@@ -819,6 +819,19 @@ def get_best_gemini_model(key, prefer_pro=False):
     return preferred[-1]  # hardcoded fallback
 
 
+def _vertex_available():
+    """True если в Secrets есть сервисный аккаунт Vertex (VERTEX_SA_JSON_B64 или [vertex_sa_json])."""
+    try:
+        return "VERTEX_SA_JSON_B64" in st.secrets or "vertex_sa_json" in st.secrets
+    except Exception:
+        return False
+
+
+VERTEX_TEXT_MODEL_PRO = "gemini-2.5-pro"
+VERTEX_TEXT_MODEL_FLASH = "gemini-2.5-flash"
+VERTEX_IMAGE_MODELS = ["gemini-2.5-flash-image"]
+
+
 def _get_gemini_client_with_fallback():
     """Vertex AI (через argon_video) → fallback на Gemini Developer API key.
 
@@ -829,7 +842,11 @@ def _get_gemini_client_with_fallback():
     try:
         from argon_video import _get_gemini_client  # cached @st.cache_resource в argon_video
         return _get_gemini_client(), True
-    except Exception:
+    except Exception as _ve:
+        if _vertex_available():
+            # Секрет Vertex есть, но клиент не поднялся — показываем реальную причину,
+            # а не уходим на ключ AI Studio (у него могут кончиться кредиты → 402)
+            raise Exception(f"Vertex AI: {str(_ve)[:200]}")
         from google import genai as _genai
         _key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("GOOGLE_API_KEY","")
         if not _key:
@@ -841,7 +858,7 @@ def _pick_gemini_model(is_vertex, prefer_pro=False):
     """Vertex us-central1 надёжно поддерживает 2.5-pro / 2.5-flash.
     Для dev-key — используем существующий dynamic resolver."""
     if is_vertex:
-        return "gemini-2.5-pro" if prefer_pro else "gemini-2.5-flash"
+        return VERTEX_TEXT_MODEL_PRO if prefer_pro else VERTEX_TEXT_MODEL_FLASH
     _key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("GOOGLE_API_KEY","")
     try:
         return get_best_gemini_model(_key, prefer_pro=prefer_pro)
@@ -1729,11 +1746,63 @@ def db_lookup_asin(asin):
         return []
 
 
+def _vertex_generate_lifestyle(image_b64, scene="outdoor lifestyle", media_type="image/jpeg"):
+    """Та же генерация lifestyle-фото, но через Vertex AI (сервисный аккаунт)."""
+    import base64 as _b64v
+    try:
+        from google.genai import types as _gtypes
+        _client, _is_vertex = _get_gemini_client_with_fallback()
+        _prompt = f"""You are a professional Amazon product photographer.
+
+Take this product image and place it in a new scene: {scene}
+
+Requirements:
+- Keep the product/person exactly as-is (same pose, clothing, proportions)
+- Replace only the background with the new scene
+- Maintain professional product photography quality
+- The result should look like a real lifestyle photo
+- Amazon-ready image quality
+- Do NOT add text, logos or watermarks"""
+        _parts = [
+            _gtypes.Part.from_bytes(data=_b64v.b64decode(image_b64), mime_type=media_type or "image/jpeg"),
+            _gtypes.Part.from_text(text=_prompt),
+        ]
+        _config = _gtypes.GenerateContentConfig(response_modalities=["IMAGE", "TEXT"])
+        _last_err = ""
+        for _model_id in VERTEX_IMAGE_MODELS:
+            try:
+                _resp = _client.models.generate_content(
+                    model=_model_id,
+                    contents=[_gtypes.Content(role="user", parts=_parts)],
+                    config=_config,
+                )
+            except Exception as _e:
+                _last_err = f"{_model_id}: {str(_e)[:200]}"
+                continue
+            _imgs = []
+            for _cand in (_resp.candidates or []):
+                for _part in ((_cand.content.parts if _cand.content else None) or []):
+                    _inl = getattr(_part, "inline_data", None)
+                    if _inl and (_inl.mime_type or "").startswith("image") and _inl.data:
+                        _data = _inl.data
+                        if isinstance(_data, (bytes, bytearray)):
+                            _data = _b64v.b64encode(_data).decode()
+                        _imgs.append({"b64": _data, "mt": _inl.mime_type})
+            if _imgs:
+                return _imgs, None
+            _last_err = f"{_model_id}: нет картинки в ответе"
+        return None, f"Gemini (Vertex) error: {_last_err}"
+    except Exception as e:
+        return None, f"Gemini (Vertex) error: {str(e)[:300]}"
+
+
 def claid_generate_lifestyle(image_b64, scene="outdoor lifestyle", media_type="image/jpeg"):
     """Generate lifestyle photo via Gemini Nano Banana Pro (gemini-3-pro-image-preview).
     Step 1: Remove background (keep product/person)
     Step 2: Generate new scene with product placed in it
     """
+    if _vertex_available():
+        return _vertex_generate_lifestyle(image_b64, scene=scene, media_type=media_type)
     gemini_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("GOOGLE_API_KEY","")
     if not gemini_key: return None, "GEMINI_API_KEY не найден в Secrets"
     try:
@@ -2171,7 +2240,10 @@ with st.sidebar:
     st.session_state["use_gemini"] = "Gemini" in _model_choice
     if st.session_state.get("use_gemini"):
         _key_for_check = st.secrets.get("GEMINI_API_KEY","")
-        if _key_for_check:
+        if _vertex_available():
+            st.session_state["gemini_model"] = VERTEX_TEXT_MODEL_PRO
+            st.caption(f"✅ Vertex AI: `{VERTEX_TEXT_MODEL_PRO}`")
+        elif _key_for_check:
             get_best_gemini_model.clear()
             _actual_model = get_best_gemini_model(_key_for_check, prefer_pro=True)
             st.session_state["gemini_model"] = _actual_model
@@ -2183,7 +2255,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**🔑 API**")
     _gkey_check = st.secrets.get("GEMINI_API_KEY","")
-    if _gkey_check:
+    if _gkey_check and not _vertex_available():
         if st.button("🔍 Проверить Gemini tier", key="btn_check_gemini", use_container_width=True):
             with st.spinner("Проверяю..."):
                 _tier_result = check_gemini_tier(_gkey_check)
@@ -2201,7 +2273,14 @@ with st.sidebar:
             st.success(f"✅ Claude: {res}")
         except Exception as e:
             st.error(f"❌ {str(e)[:60]}")
-    if _ac2.button("🧪 Gemini", key="api_test_gem"):
+    _gem_test_clicked = _ac2.button("🧪 Gemini", key="api_test_gem")
+    if _gem_test_clicked and _vertex_available():
+        try:
+            res = gemini_call("Say: OK", max_tokens=20)
+            st.success(f"✅ Gemini (Vertex AI): {res[:40]}")
+        except Exception as e:
+            st.error(f"❌ {str(e)[:200]}")
+    elif _gem_test_clicked:
         get_available_gemini_models.clear()
         get_best_gemini_model.clear()
         _key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("GOOGLE_API_KEY","")
@@ -5621,7 +5700,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
@@ -6072,7 +6151,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
@@ -6443,7 +6522,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
@@ -6909,7 +6988,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
@@ -7575,7 +7654,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
@@ -8619,7 +8698,7 @@ SCORE: [0-100]%
                 st.rerun()
 
     # ── Claid AI Photo Generator ──────────────────────────────────────────────
-    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","")
+    _claid_key = st.secrets.get("GEMINI_API_KEY","") or st.secrets.get("CLAID_API_KEY","") or _vertex_available()
     if _claid_key:  # GEMINI_API_KEY
         with st.expander("🎨 AI-генерация lifestyle фото — Gemini Nano Banana Pro", expanded=False):
             st.caption("Выбери любое фото из анализа или загрузи своё → AI создаст lifestyle сцену")
