@@ -1,0 +1,58 @@
+# Выкат Content Studio в Cloud Run. Триггер studio-main на push в main, только при изменениях в studio/**
+# и в этом файле (docs: studio/README.md, «Облако»). Вся конфигурация сервиса — здесь.
+# Секретов в файле нет: Cloud Run берёт их из Secret Manager по именам.
+
+substitutions:
+  _REGION: europe-west1
+  _SERVICE: studio
+  _AR_REPO: studio
+  _RUNTIME_SA: studio-run@reorder-497714.iam.gserviceaccount.com
+  # Адреса студии через запятую: первый — основной (lib/auth/origin.ts). Адрес run.app — после первого выката.
+  _STUDIO_HOSTS: studio.maximumstores.online
+  # Client ID OAuth-клиента studio (не секрет) — задаётся после создания клиента
+  _AUTH_GOOGLE_ID: ""
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+
+steps:
+  - id: check-config
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        if [ -z "${_AUTH_GOOGLE_ID}" ]; then
+          echo "Не задан _AUTH_GOOGLE_ID (Client ID OAuth-клиента studio)"; exit 1
+        fi
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    dir: studio
+    args: [build, -t, "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$COMMIT_SHA", "."]
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: [push, "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$COMMIT_SHA"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_SERVICE}:$COMMIT_SHA
+      - --region=${_REGION}
+      - --service-account=${_RUNTIME_SA}
+      - --min-instances=0
+      - --max-instances=2
+      - --cpu=1
+      - --memory=512Mi
+      - --concurrency=80
+      - --timeout=60
+      - --port=8080
+      - --labels=app=studio,commit=$SHORT_SHA
+      - --set-env-vars=^;^STUDIO_HOSTS=${_STUDIO_HOSTS};AUTH_TRUST_HOST=true;STUDIO_ALLOWED_DOMAIN=maximumstores.online;AUTH_GOOGLE_ID=${_AUTH_GOOGLE_ID};APP_VERSION=$SHORT_SHA;BQ_PROJECT_ID=$PROJECT_ID;BQ_LOCATION=EU
+      - --set-secrets=AUTH_SECRET=studio-auth-secret:latest,AUTH_GOOGLE_SECRET=studio-google-client-secret:latest

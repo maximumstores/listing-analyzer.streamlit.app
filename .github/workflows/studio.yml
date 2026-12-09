@@ -1,0 +1,31 @@
+# Проверки Content Studio: lint, типы, тесты, сборка. Доступа в Google Cloud нет — выкат делает Cloud Build.
+name: studio
+on:
+  pull_request:
+    paths: ["studio/**", "cloudbuild.studio.yaml", ".github/workflows/studio.yml"]
+  push:
+    branches: [main]
+    paths: ["studio/**", "cloudbuild.studio.yaml", ".github/workflows/studio.yml"]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+        env:
+          AUTH_SECRET: ci-only-not-a-secret
